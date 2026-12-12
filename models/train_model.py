@@ -31,16 +31,23 @@ def run_training():
     df = pd.read_csv(data_path)
     
     # Feature Engineering
+    cancellation_multiplier = (
+        (1.0 - 0.55 * df["is_festive_season"]) * 
+        (1.0 - 0.25 * df["is_weekend"])
+    )
+    df["effective_cancellation_rate"] = df["base_cancellation_rate"] * cancellation_multiplier
     df["wl_per_day"] = df["current_wl"] / (df["lead_time_days"] + 1e-4)
     df["log_current_wl"] = np.log1p(df["current_wl"])
     df["lead_time_sqrt"] = np.sqrt(df["lead_time_days"])
-    df["expected_clearance_ratio"] = (df["lead_time_days"] * df["base_cancellation_rate"] * 10) / (df["current_wl"] + 1)
+    df["expected_clearance_ratio"] = (df["lead_time_days"] * df["effective_cancellation_rate"] * 10) / (df["current_wl"] + 1)
+    df["rush_pressure"] = (df["is_festive_season"] * 2.0 + df["is_weekend"] * 1.0)
     
     categorical_features = ["corridor", "train_category", "coach_class", "quota"]
     numerical_features = [
         "current_wl", "lead_time_days", "is_festive_season", 
-        "is_weekend", "base_cancellation_rate", "wl_per_day", 
-        "log_current_wl", "lead_time_sqrt", "expected_clearance_ratio"
+        "is_weekend", "base_cancellation_rate", "effective_cancellation_rate",
+        "wl_per_day", "log_current_wl", "lead_time_sqrt", 
+        "expected_clearance_ratio", "rush_pressure"
     ]
     
     X = df[categorical_features + numerical_features]

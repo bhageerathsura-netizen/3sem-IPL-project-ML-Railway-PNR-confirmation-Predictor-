@@ -48,3 +48,11 @@ $RECYCLE.BIN/
 
 # Temporary logs
 *.log
+
+# Local user accounts (hashed passwords)
+data/users.json
+
+# SQLite database (user accounts, login history, tickets)
+data/railpredict.db
+data/railpredict.db-*
+data/users.json.migrated

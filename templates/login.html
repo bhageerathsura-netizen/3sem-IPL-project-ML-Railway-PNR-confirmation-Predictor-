@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% if mode == "signup" %}Create Account{% elif mode == "2fa" %}Verify Login{% else %}Login{% endif %} • RailPredict AI</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body class="login-body">
+
+    <div class="tricolor-strip"></div>
+
+    <main class="login-shell">
+        <!-- Left: brand panel -->
+        <section class="login-brand">
+            <div class="flex items-center space-x-3">
+                <div class="w-11 h-11 rounded-xl bg-white/10 border border-white/20 flex items-center justify-center text-white flex-shrink-0">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M13 10V3L4 14h7v7l9-11h-7z" />
+                    </svg>
+                </div>
+                <span class="font-extrabold text-xl tracking-tight">RailPredict<span class="text-orange-400">.AI</span></span>
+            </div>
+
+            <div class="space-y-3">
+                <h1 class="text-2xl sm:text-3xl font-extrabold leading-tight">Know your waitlist chances before you travel.</h1>
+                <p class="text-sm text-blue-100 leading-relaxed max-w-md">
+                    Predict PNR confirmation, find better trains when your chance is low, and book in one place.
+                </p>
+            </div>
+
+            <ul class="space-y-2.5 text-sm text-blue-50">
+                <li class="flex items-center gap-2.5"><span class="login-tick">✓</span>AI waitlist confirmation forecast</li>
+                <li class="flex items-center gap-2.5"><span class="login-tick">✓</span>Better train suggestions when the chance is low</li>
+                <li class="flex items-center gap-2.5"><span class="login-tick">✓</span>Book tickets and keep your e-tickets</li>
+            </ul>
+        </section>
+
+        <!-- Right: form -->
+        <section class="login-card">
+            <div class="space-y-1">
+                <h2 class="text-xl font-extrabold text-slate-900">
+                    {% if mode == "signup" %}Create your account{% elif mode == "2fa" %}Two-factor verification{% else %}Welcome back{% endif %}
+                </h2>
+                <p class="text-xs text-slate-500">
+                    {% if mode == "signup" %}Sign up to plan trips and book tickets.{% elif mode == "2fa" %}Open your authenticator app and enter the 6-digit code for <span class="font-semibold text-slate-700">RailPredict AI ({{ username }})</span>.{% else %}Log in to continue to RailPredict AI.{% endif %}
+                </p>
+            </div>
+
+            {% if error %}
+            <div class="login-error" role="alert">{{ error }}</div>
+            {% endif %}
+
+            {% if mode == "signup" %}
+            <form method="post" action="/signup" class="space-y-4" novalidate>
+                <div>
+                    <label class="rp-label" for="full_name">Full name</label>
+                    <input class="rp-input" type="text" id="full_name" name="full_name" value="{{ full_name or '' }}" autocomplete="name" required autofocus>
+                </div>
+                <div>
+                    <label class="rp-label" for="username">Username</label>
+                    <input class="rp-input" type="text" id="username" name="username" value="{{ username or '' }}" autocomplete="username" required>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                        <label class="rp-label" for="password">Password</label>
+                        <input class="rp-input" type="password" id="password" name="password" autocomplete="new-password" minlength="6" required>
+                    </div>
+                    <div>
+                        <label class="rp-label" for="confirm_password">Confirm password</label>
+                        <input class="rp-input" type="password" id="confirm_password" name="confirm_password" autocomplete="new-password" minlength="6" required>
+                    </div>
+                </div>
+                <button type="submit" class="btn-primary w-full justify-center py-3">Create Account</button>
+            </form>
+            <p class="text-xs text-slate-600 text-center">
+                Already have an account? <a href="/login" class="login-link">Log in</a>
+            </p>
+            {% elif mode == "2fa" %}
+            <form method="post" action="/login/2fa" class="space-y-4" novalidate>
+                <div>
+                    <label class="rp-label" for="code">Authentication code</label>
+                    <input class="rp-input otp-input mono" type="text" id="code" name="code"
+                           inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"
+                           placeholder="123456" required autofocus>
+                </div>
+                <button type="submit" class="btn-primary w-full justify-center py-3">Verify &amp; Log In</button>
+            </form>
+
+            <details class="text-xs text-slate-600">
+                <summary class="cursor-pointer font-semibold text-slate-700">Lost your phone? Use a backup code</summary>
+                <p class="mt-2">Enter one of the 8-character backup codes you saved when you turned on 2FA (like <span class="mono">K7QF-M2XA</span>). Each code works only once.</p>
+                <button type="button" id="btnUseBackup" class="btn-outline text-xs py-1.5 px-3 mt-2">Enter a backup code instead</button>
+            </details>
+
+            <p class="text-xs text-slate-600 text-center">
+                Not you? <a href="/login" class="login-link">Back to login</a>
+            </p>
+            {% else %}
+            <form method="post" action="/login" class="space-y-4" novalidate>
+                <div>
+                    <label class="rp-label" for="username">Username</label>
+                    <input class="rp-input" type="text" id="username" name="username" value="{{ username or '' }}" autocomplete="username" required autofocus>
+                </div>
+                <div>
+                    <label class="rp-label" for="password">Password</label>
+                    <input class="rp-input" type="password" id="password" name="password" autocomplete="current-password" required>
+                </div>
+                <button type="submit" class="btn-primary w-full justify-center py-3">Log In</button>
+            </form>
+
+            <div class="login-demo">
+                <div>
+                    <span class="font-bold text-slate-800 block">Demo account</span>
+                    <span class="mono text-slate-600">{{ demo_username }} / {{ demo_password }}</span>
+                </div>
+                <button type="button" id="btnFillDemo" class="btn-outline text-xs py-1.5 px-3">Use demo</button>
+            </div>
+
+            <p class="text-xs text-slate-600 text-center">
+                New to RailPredict? <a href="/signup" class="login-link">Create an account</a>
+            </p>
+            {% endif %}
+        </section>
+    </main>
+
+    {% if mode == "2fa" %}
+    <script>
+        const codeInput = document.getElementById("code");
+        document.getElementById("btnUseBackup").addEventListener("click", () => {
+            codeInput.removeAttribute("pattern");
+            codeInput.setAttribute("maxlength", "9");
+            codeInput.setAttribute("inputmode", "text");
+            codeInput.placeholder = "XXXX-XXXX";
+            document.querySelector("label[for=code]").textContent = "Backup code";
+            codeInput.value = "";
+            codeInput.focus();
+        });
+    </script>
+    {% endif %}
+
+    {% if mode == "login" %}
+    <script>
+        document.getElementById("btnFillDemo").addEventListener("click", () => {
+            document.getElementById("username").value = {{ demo_username|tojson }};
+            document.getElementById("password").value = {{ demo_password|tojson }};
+            document.getElementById("password").focus();
+        });
+    </script>
+    {% endif %}
+</body>
+</html>

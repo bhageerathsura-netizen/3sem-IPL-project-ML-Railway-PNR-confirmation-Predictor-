@@ -422,3 +422,309 @@ input[type="range"] {
     gap: 8px;
     font-weight: 600;
 }
+
+/* Low-probability rescue: alternative trains in the PNR Forecaster */
+.alt-trains-section {
+    border-left: 4px solid var(--rp-red);
+}
+
+.alt-step {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+
+.alt-step-num {
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: var(--rp-navy);
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 11px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.alt-train-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border: 1px solid #e2e8f0;
+    border-radius: 10px;
+    padding: 12px 14px;
+    background: #ffffff;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.alt-train-row:hover {
+    border-color: #94a3b8;
+    box-shadow: 0 2px 10px rgba(15, 35, 71, 0.06);
+}
+
+.alt-train-row.best {
+    border-color: #6ee7b7;
+    background: #f0fdf4;
+}
+
+/* Login / sign-up page */
+.login-body {
+    background: linear-gradient(160deg, #eef2f9 0%, #f8fafc 60%);
+}
+
+.login-shell {
+    max-width: 980px;
+    margin: 0 auto;
+    padding: 48px 16px;
+    min-height: calc(100vh - 4px);
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 0;
+    align-content: center;
+}
+
+@media (min-width: 860px) {
+    .login-shell {
+        grid-template-columns: 1fr 1fr;
+    }
+}
+
+.login-brand {
+    background: linear-gradient(135deg, #0f2347 0%, #1e3a8a 100%);
+    color: #ffffff;
+    padding: 36px 32px;
+    border-radius: 16px 16px 0 0;
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+    justify-content: space-between;
+    position: relative;
+    overflow: hidden;
+}
+
+.login-brand::after {
+    content: '';
+    position: absolute;
+    right: -40px;
+    bottom: -40px;
+    width: 200px;
+    height: 200px;
+    background: radial-gradient(circle, rgba(234, 88, 12, 0.35) 0%, transparent 70%);
+    pointer-events: none;
+}
+
+.login-card {
+    background: #ffffff;
+    border: 1px solid var(--rp-border);
+    border-top: none;
+    border-radius: 0 0 16px 16px;
+    padding: 36px 32px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    box-shadow: 0 10px 30px rgba(15, 35, 71, 0.08);
+}
+
+@media (min-width: 860px) {
+    .login-brand {
+        border-radius: 16px 0 0 16px;
+    }
+    .login-card {
+        border-top: 1px solid var(--rp-border);
+        border-left: none;
+        border-radius: 0 16px 16px 0;
+    }
+}
+
+.login-tick {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: rgba(16, 185, 129, 0.2);
+    color: #6ee7b7;
+    font-size: 11px;
+    font-weight: 800;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.login-error {
+    background: var(--rp-red-light);
+    color: var(--rp-red);
+    border: 1px solid #fecaca;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+.login-demo {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    background: var(--rp-navy-light);
+    border: 1px dashed #b6c3dc;
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 12px;
+}
+
+.login-link {
+    color: var(--rp-orange);
+    font-weight: 700;
+}
+
+.login-link:hover {
+    text-decoration: underline;
+}
+
+.user-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.user-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    background: var(--rp-navy);
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+/* My Bookings: history summary, filters, statuses */
+.stat-tile {
+    border: 1px solid var(--rp-border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    background: #f8fafc;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.stat-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--rp-text-muted);
+}
+
+.stat-value {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 20px;
+    font-weight: 800;
+    color: var(--rp-text-main);
+}
+
+.filter-chip {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--rp-border);
+    background: #ffffff;
+    color: var(--rp-text-muted);
+    transition: all 0.15s ease;
+}
+
+.filter-chip:hover {
+    border-color: var(--rp-border-hover);
+    color: var(--rp-text-main);
+}
+
+.filter-chip.active {
+    background: var(--rp-navy);
+    border-color: var(--rp-navy);
+    color: #ffffff;
+}
+
+.status-pill {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 4px;
+    border: 1px solid;
+    text-transform: uppercase;
+}
+
+.status-confirmed { color: #047857; background: #ecfdf5; border-color: #a7f3d0; }
+.status-rac       { color: #b45309; background: #fffbeb; border-color: #fde68a; }
+.status-waitlist  { color: #b91c1c; background: #fef2f2; border-color: #fecaca; }
+.status-cancelled { color: #475569; background: #f1f5f9; border-color: #cbd5e1; }
+.status-travelled { color: #1d4ed8; background: #eff6ff; border-color: #bfdbfe; }
+
+.ticket-card-cancelled {
+    opacity: 0.7;
+    background: #f8fafc !important;
+}
+
+.ticket-cancelled-banner {
+    text-align: center;
+    font-weight: 800;
+    letter-spacing: 0.3em;
+    color: var(--rp-red);
+    border: 2px dashed var(--rp-red);
+    border-radius: 8px;
+    padding: 6px;
+    background: var(--rp-red-light);
+}
+
+/* Two-factor authentication */
+.otp-input {
+    font-size: 22px;
+    letter-spacing: 0.35em;
+    text-align: center;
+    font-weight: 700;
+}
+
+.qr-box {
+    width: 176px;
+    height: 176px;
+    padding: 6px;
+    background: #ffffff;
+    border: 1px solid var(--rp-border);
+    border-radius: 10px;
+    flex-shrink: 0;
+}
+
+.qr-box svg {
+    width: 100%;
+    height: 100%;
+}
+
+.backup-code-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.backup-code-grid span {
+    font-family: 'JetBrains Mono', monospace;
+    font-weight: 700;
+    font-size: 13px;
+    text-align: center;
+    padding: 6px;
+    border-radius: 6px;
+    background: #f8fafc;
+    border: 1px dashed #cbd5e1;
+}

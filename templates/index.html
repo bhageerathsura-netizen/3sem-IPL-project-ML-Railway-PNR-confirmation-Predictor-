@@ -35,7 +35,8 @@
             </div>
 
             <!-- Quick Helpline & Status -->
-            <div class="hidden md:flex items-center space-x-5 text-xs text-slate-600">
+            <div class="flex items-center gap-4 text-xs text-slate-600">
+            <div class="hidden md:flex items-center space-x-5">
                 <div class="flex items-center space-x-2 bg-emerald-50 px-3 py-1.5 rounded-full border border-emerald-200">
                     <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
                     <span class="font-semibold text-emerald-800">AI Engine Online (&lt; 15ms)</span>
@@ -44,6 +45,17 @@
                     <span class="text-[11px] text-slate-400 block">Railway Helpline</span>
                     <span class="font-bold text-slate-800 mono">139 / 14646</span>
                 </div>
+            </div>
+
+            <!-- Signed-in user -->
+            <div class="user-chip md:border-l md:border-slate-200 md:pl-4">
+                <span class="user-avatar">{{ (full_name or username or "U")[0]|upper }}</span>
+                <span class="hidden sm:flex flex-col leading-tight">
+                    <span class="font-semibold text-slate-800 max-w-[160px] truncate" id="currentUserName">{{ full_name or username }}</span>
+                    <span class="text-[10px] text-slate-400">{% if previous_login %}Last login: {{ previous_login }}{% else %}First login - welcome!{% endif %}</span>
+                </span>
+                <a href="/logout" class="btn-outline text-xs py-1.5 px-3">Logout</a>
+            </div>
             </div>
         </div>
 
@@ -326,6 +338,29 @@
                         </div>
                     </div>
 
+                    <!-- Low-probability Rescue: alternative trains + direct booking -->
+                    <div id="altTrainsSection" class="rp-card p-6 space-y-4 alt-trains-section hidden">
+                        <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-2 pb-3 border-b border-rose-100">
+                            <div>
+                                <span class="text-[11px] font-bold uppercase tracking-wide text-rose-700 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded">Low Confirmation Alert</span>
+                                <h3 class="text-base font-bold text-slate-900 mt-2">Better Trains to Book Instead</h3>
+                                <p id="altTrainsSubtitle" class="text-xs text-slate-500 mt-0.5">These options have a higher chance of a confirmed berth.</p>
+                            </div>
+                            <span id="altTrainsTravelDate" class="text-xs font-semibold text-slate-600 mono whitespace-nowrap"></span>
+                        </div>
+
+                        <!-- Step guide -->
+                        <ol class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-600">
+                            <li class="alt-step"><span class="alt-step-num">1</span>Pick a train with a higher chance</li>
+                            <li class="alt-step"><span class="alt-step-num">2</span>Click "Book Now" and add passenger details</li>
+                            <li class="alt-step"><span class="alt-step-num">3</span>Get your e-ticket in My Bookings</li>
+                        </ol>
+
+                        <div id="altTrainsList" class="space-y-3"></div>
+
+                        <div id="altSplitJourney" class="hidden"></div>
+                    </div>
+
                     <!-- Trajectory Chart -->
                     <div class="rp-card p-6">
                         <div class="flex items-center justify-between mb-3">
@@ -366,22 +401,129 @@
             <div class="rp-card p-6">
                 <div class="flex items-center justify-between pb-3.5 border-b border-slate-200 mb-5">
                     <div>
-                        <h2 class="text-lg font-bold text-slate-900">Your Reserved E-Tickets & Boarding Passes</h2>
-                        <p class="text-xs text-slate-500">Official IRCTC-format Electronic Reservation Slips (ERS) with live PNR tracking.</p>
+                        <h2 class="text-lg font-bold text-slate-900">Your Booking History</h2>
+                        <p class="text-xs text-slate-500">Every ticket you book is saved to your account, even after you log out.</p>
                     </div>
                     <button id="btnNewSearchFromTickets" class="btn-primary text-xs py-2 px-3.5">
                         <span>Book Another Ticket</span>
                     </button>
                 </div>
 
+                <!-- Booking summary -->
+                <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 mb-5">
+                    <div class="stat-tile"><span class="stat-label">Total bookings</span><span class="stat-value" id="statTotal">0</span></div>
+                    <div class="stat-tile"><span class="stat-label">Upcoming</span><span class="stat-value text-blue-700" id="statUpcoming">0</span></div>
+                    <div class="stat-tile"><span class="stat-label">Completed</span><span class="stat-value text-emerald-700" id="statCompleted">0</span></div>
+                    <div class="stat-tile"><span class="stat-label">Cancelled</span><span class="stat-value text-rose-700" id="statCancelled">0</span></div>
+                    <div class="stat-tile col-span-2 sm:col-span-1"><span class="stat-label">Total spent</span><span class="stat-value" id="statSpent">₹0</span></div>
+                </div>
+
+                <!-- Filters -->
+                <div class="flex flex-wrap gap-2 mb-4" id="ticketFilters">
+                    <button type="button" class="filter-chip active" data-filter="all">All</button>
+                    <button type="button" class="filter-chip" data-filter="upcoming">Upcoming</button>
+                    <button type="button" class="filter-chip" data-filter="completed">Completed</button>
+                    <button type="button" class="filter-chip" data-filter="cancelled">Cancelled</button>
+                </div>
+
                 <!-- Booked Tickets Grid -->
                 <div id="bookedTicketsList" class="space-y-4">
                     <!-- Populated by JS -->
-                    <div class="text-center py-12 text-slate-400">
-                        <svg class="w-12 h-12 mx-auto text-slate-300 mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M15 5v2m0 4v2m0 4v2M5 5a2 2 0 00-2 2v3a2 2 0 110 4v3a2 2 0 002 2h14a2 2 0 002-2v-3a2 2 0 110-4V7a2 2 0 00-2-2H5z"></path></svg>
-                        <p class="text-sm font-semibold text-slate-600">No tickets reserved yet in this session</p>
-                        <p class="text-xs text-slate-400 mt-0.5">Search any train and click "Book Berth" to generate an official digital ticket.</p>
+                </div>
+            </div>
+
+            <!-- Two-factor authentication -->
+            <div class="rp-card p-6 space-y-4" id="twoFactorCard">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-3.5 border-b border-slate-200">
+                    <div>
+                        <h2 class="text-base font-bold text-slate-900">Two-Factor Authentication (2FA)</h2>
+                        <p class="text-xs text-slate-500">Protect your account with a code from an authenticator app (Google Authenticator, Microsoft Authenticator, Authy).</p>
                     </div>
+                    <span id="tfaStatusPill" class="status-pill status-cancelled">Off</span>
+                </div>
+
+                <div id="tfaMessage" class="hidden text-xs font-semibold rounded-lg px-3 py-2"></div>
+
+                <!-- State: off -->
+                <div id="tfaOff" class="hidden flex flex-wrap items-center justify-between gap-3">
+                    <p class="text-xs text-slate-600 max-w-xl">With 2FA on, logging in needs your password <span class="font-semibold">and</span> a 6-digit code from your phone, so a stolen password alone is not enough.</p>
+                    <button type="button" id="btnTfaStart" class="btn-primary text-xs py-2 px-3.5">Turn on 2FA</button>
+                </div>
+
+                <!-- State: setting up -->
+                <div id="tfaSetup" class="hidden space-y-4">
+                    <div class="flex flex-col sm:flex-row gap-5 items-start">
+                        <div class="qr-box" id="tfaQr"></div>
+                        <ol class="text-xs text-slate-700 space-y-2 list-decimal pl-4">
+                            <li>Open your authenticator app and tap <span class="font-semibold">+</span> / <span class="font-semibold">Add account</span>.</li>
+                            <li>Scan this QR code. If you can't scan it, choose "Enter a setup key" and type:
+                                <span class="block mono font-bold text-slate-900 bg-slate-50 border border-slate-200 rounded px-2 py-1 mt-1 break-all" id="tfaManualKey"></span>
+                            </li>
+                            <li>Type the 6-digit code the app shows for <span class="font-semibold">RailPredict AI</span>:</li>
+                        </ol>
+                    </div>
+                    <form id="tfaEnableForm" class="flex flex-wrap items-end gap-3">
+                        <div>
+                            <label class="rp-label" for="tfaEnableCode">Code from the app</label>
+                            <input class="rp-input otp-input w-44" type="text" id="tfaEnableCode" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="123456">
+                        </div>
+                        <button type="submit" class="btn-primary text-xs py-2 px-3.5">Confirm &amp; Turn On</button>
+                        <button type="button" id="btnTfaCancelSetup" class="btn-outline text-xs py-2 px-3.5">Cancel</button>
+                    </form>
+                </div>
+
+                <!-- State: on -->
+                <div id="tfaOn" class="hidden space-y-3">
+                    <p class="text-xs text-slate-600">2FA is on<span id="tfaEnabledSince"></span>. Backup codes left: <span class="font-bold text-slate-900 mono" id="tfaBackupLeft">0</span></p>
+                    <div class="flex flex-wrap gap-2">
+                        <button type="button" class="btn-outline text-xs py-1.5 px-3" data-tfa-action="backup">Get new backup codes</button>
+                        <button type="button" class="btn-outline text-xs py-1.5 px-3 text-rose-700" data-tfa-action="disable">Turn off 2FA</button>
+                    </div>
+                    <form id="tfaConfirmForm" class="hidden flex flex-wrap items-end gap-3 pt-2 border-t border-slate-100">
+                        <p class="w-full text-xs text-slate-600" id="tfaConfirmHint"></p>
+                        <div>
+                            <label class="rp-label" for="tfaConfirmPassword">Password</label>
+                            <input class="rp-input w-48" type="password" id="tfaConfirmPassword" autocomplete="current-password">
+                        </div>
+                        <div>
+                            <label class="rp-label" for="tfaConfirmCode">Code from app or backup code</label>
+                            <input class="rp-input mono w-48" type="text" id="tfaConfirmCode" autocomplete="one-time-code" maxlength="9" placeholder="123456">
+                        </div>
+                        <button type="submit" class="btn-primary text-xs py-2 px-3.5" id="tfaConfirmSubmit">Confirm</button>
+                        <button type="button" class="btn-outline text-xs py-2 px-3.5" id="btnTfaConfirmCancel">Cancel</button>
+                    </form>
+                </div>
+
+                <!-- Backup codes, shown once -->
+                <div id="tfaBackupCodes" class="hidden rounded-lg border border-amber-300 bg-amber-50 p-4 space-y-3">
+                    <div>
+                        <span class="text-sm font-bold text-slate-900 block">Save your backup codes now</span>
+                        <span class="text-xs text-slate-600">If you lose your phone, each of these codes lets you log in once. They won't be shown again.</span>
+                    </div>
+                    <div class="backup-code-grid max-w-sm" id="tfaBackupCodeList"></div>
+                    <div class="flex flex-wrap gap-2">
+                        <button type="button" class="btn-outline text-xs py-1.5 px-3" id="btnTfaCopyCodes">Copy codes</button>
+                        <button type="button" class="btn-primary text-xs py-1.5 px-3" id="btnTfaCodesSaved">I've saved them</button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Account activity -->
+            <div class="rp-card p-6">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-3.5 border-b border-slate-200 mb-4">
+                    <div>
+                        <h2 class="text-base font-bold text-slate-900">Account Activity</h2>
+                        <p class="text-xs text-slate-500" id="accountMemberSince">Recent logins to your account.</p>
+                    </div>
+                    <span class="text-xs font-semibold text-slate-600 mono">@{{ username }}</span>
+                </div>
+                <div class="overflow-x-auto">
+                    <table class="w-full text-xs text-left">
+                        <thead class="text-slate-500 uppercase text-[10px] tracking-wide">
+                            <tr><th class="py-2 pr-4">Time</th><th class="py-2 pr-4">Result</th><th class="py-2 pr-4">IP address</th><th class="py-2">Device</th></tr>
+                        </thead>
+                        <tbody id="loginHistoryRows" class="divide-y divide-slate-100"></tbody>
+                    </table>
                 </div>
             </div>
         </div>
@@ -507,7 +649,7 @@
                     <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         <div class="sm:col-span-2">
                             <label class="rp-label">Full Name (As per Govt. ID)</label>
-                            <input type="text" id="p1Name" value="Piyush Sharma" required class="rp-input">
+                            <input type="text" id="p1Name" value="{{ full_name or 'Piyush Sharma' }}" required class="rp-input">
                         </div>
                         <div>
                             <label class="rp-label">Age</label>
@@ -587,6 +729,7 @@
             </div>
 
             <div class="ers-ticket space-y-4" id="ersPrintableArea">
+                <div id="ticketCancelledBanner" class="hidden ticket-cancelled-banner">CANCELLED</div>
                 <div class="ers-ticket-header">
                     <div>
                         <div class="text-xs font-extrabold text-blue-900 tracking-wider uppercase">Indian Railways • IRCTC E-Ticket</div>

@@ -3,7 +3,25 @@
  * Refined, Calm UI with Smooth Transitions, Real-time Train Search, and Official IRCTC E-Tickets.
  */
 
+// Send the user back to the login page if their session has ended
+const _origFetch = window.fetch.bind(window);
+window.fetch = async (...args) => {
+    const response = await _origFetch(...args);
+    if (response.status === 401) {
+        window.location.href = "/login";
+    }
+    return response;
+};
+
 let trajectoryChart = null;
+let myTicketsCache = [];
+let activeTicketFilter = "all";
+
+function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, ch => (
+        { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+    ));
+}
 let featureImportanceChart = null;
 let corridorsData = {};
 let currentSelectedTrainForBooking = null;
@@ -49,6 +67,9 @@ document.addEventListener("DOMContentLoaded", () => {
     initDatePickers();
     loadMetrics();
     startTatkalTimer();
+    loadBookedTickets();
+    loadAccountActivity();
+    initTwoFactor();
     
     // Auto-search default corridor for trains
     performTrainSearch();
@@ -63,6 +84,22 @@ function initDatePickers() {
         today.setDate(today.getDate() + 10);
         searchDateInput.value = today.toISOString().split("T")[0];
         searchDateInput.min = new Date().toISOString().split("T")[0];
+
+        syncWeekendFromSearchDate(searchDateInput.value);
+        searchDateInput.addEventListener("change", (e) => {
+            syncWeekendFromSearchDate(e.target.value);
+        });
+    }
+}
+
+function syncWeekendFromSearchDate(dateStr) {
+    if (!dateStr) return;
+    const d = new Date(dateStr + "T00:00:00");
+    const day = d.getDay();
+    const isWknd = (day === 0 || day === 6);
+    const cb = document.getElementById("searchWeekend");
+    if (cb) {
+        cb.checked = isWknd;
     }
 }
 
@@ -92,9 +129,19 @@ function initTabNavigation() {
 
                 if (t.btn === "tabBtnMyTickets") {
                     loadBookedTickets();
+                    loadAccountActivity();
                 }
             });
         }
+    });
+
+    // Booking history filters
+    document.querySelectorAll("#ticketFilters .filter-chip").forEach(chip => {
+        chip.addEventListener("click", () => {
+            activeTicketFilter = chip.getAttribute("data-filter");
+            document.querySelectorAll("#ticketFilters .filter-chip").forEach(c => c.classList.toggle("active", c === chip));
+            renderTicketList();
+        });
     });
 
     // Quick shortcut button inside tickets tab
@@ -184,6 +231,20 @@ function initEventListeners() {
         performTrainSearch();
     });
 
+    // Reactive recalculation when festive or weekend toggles change
+    document.getElementById("searchFestive")?.addEventListener("change", () => {
+        performTrainSearch();
+    });
+    document.getElementById("searchWeekend")?.addEventListener("change", () => {
+        performTrainSearch();
+    });
+    document.getElementById("isFestive")?.addEventListener("change", () => {
+        runPrediction();
+    });
+    document.getElementById("isWeekend")?.addEventListener("change", () => {
+        runPrediction();
+    });
+
     // Interactive slider sync
     const leadSlider = document.getElementById("leadTimeSlider");
     const leadInput = document.getElementById("leadTimeDays");
@@ -258,13 +319,15 @@ async function performTrainSearch() {
     const travelDate = document.getElementById("searchDate").value || "";
     const preferredClass = document.getElementById("searchClass").value || "3A";
     const quota = document.getElementById("searchQuota").value || "GNWL";
+    const isFestive = document.getElementById("searchFestive")?.checked ? 1 : 0;
+    const isWeekend = document.getElementById("searchWeekend")?.checked ? 1 : 0;
 
     const btn = document.getElementById("btnSearchTrains");
     btn.disabled = true;
     btn.innerHTML = `<span class="inline-block animate-spin mr-2">⚙</span> Finding Services...`;
 
     try {
-        const url = `/api/search_trains?corridor=${encodeURIComponent(corridor)}&date=${encodeURIComponent(travelDate)}&class=${encodeURIComponent(preferredClass)}&quota=${encodeURIComponent(quota)}`;
+        const url = `/api/search_trains?corridor=${encodeURIComponent(corridor)}&date=${encodeURIComponent(travelDate)}&class=${encodeURIComponent(preferredClass)}&quota=${encodeURIComponent(quota)}&is_festive_season=${isFestive}&is_weekend=${isWeekend}`;
         const response = await fetch(url);
         const res = await response.json();
 
@@ -281,7 +344,15 @@ async function performTrainSearch() {
 
 function renderTrainSearchResults(data) {
     document.getElementById("searchResultsHeader").textContent = `${data.origin} ➔ ${data.destination}`;
-    document.getElementById("searchResultsSub").textContent = `Departure on ${data.travel_date} (${data.days_left} days left). Real-time confirmation intelligence.`;
+    let rushNote = "";
+    if (data.is_festive_season && data.is_weekend) {
+        rushNote = " • ⚠️ Festive Rush + Weekend Travel (Clearance velocities throttled)";
+    } else if (data.is_festive_season) {
+        rushNote = " • ⚠️ Festive Rush Active (Throttled passenger cancellation)";
+    } else if (data.is_weekend) {
+        rushNote = " • 📅 Weekend Travel Active";
+    }
+    document.getElementById("searchResultsSub").textContent = `Departure on ${data.travel_date} (${data.days_left} days left)${rushNote}. Real-time confirmation intelligence.`;
     document.getElementById("trainsFoundCount").textContent = `${data.trains.length} Direct Express Services`;
 
     // 1. Render Smart Route Box
@@ -444,7 +515,7 @@ async function submitTicketBooking() {
             train_number: currentSelectedTrainForBooking.train_number,
             train_name: currentSelectedTrainForBooking.train_name,
             coach_class: currentSelectedTrainForBooking.coach_class,
-            quota: document.getElementById("searchQuota").value || "GNWL",
+            quota: currentSelectedTrainForBooking.quota || document.getElementById("searchQuota").value || "GNWL",
             travel_date: currentSelectedTrainForBooking.travel_date,
             corridor: currentSelectedTrainForBooking.corridor,
             total_fare: currentSelectedTrainForBooking.fare,
@@ -492,14 +563,15 @@ function showOfficialTicket(ticket) {
         const tr = document.createElement("tr");
         tr.innerHTML = `
             <td class="p-2 font-bold mono text-slate-700">${idx + 1}</td>
-            <td class="p-2 font-bold text-slate-900">${p.name}</td>
-            <td class="p-2 text-slate-600">${p.age} / ${p.gender}</td>
-            <td class="p-2 font-bold text-emerald-700">${p.booking_status}</td>
-            <td class="p-2 font-extrabold mono text-blue-900">${p.current_status}</td>
+            <td class="p-2 font-bold text-slate-900">${escapeHtml(p.name)}</td>
+            <td class="p-2 text-slate-600">${escapeHtml(p.age)} / ${escapeHtml(p.gender)}</td>
+            <td class="p-2 font-bold text-emerald-700">${escapeHtml(p.booking_status)}</td>
+            <td class="p-2 font-extrabold mono text-blue-900">${escapeHtml(p.current_status)}</td>
         `;
         tbody.appendChild(tr);
     });
 
+    document.getElementById("ticketCancelledBanner").classList.toggle("hidden", ticket.status !== "CANCELLED");
     document.getElementById("ticketModal").classList.add("open");
 }
 
@@ -507,56 +579,285 @@ async function loadBookedTickets() {
     try {
         const response = await fetch("/api/my_tickets");
         const res = await response.json();
-        if (res.status === "success") {
-            const list = document.getElementById("bookedTicketsList");
-            const badge = document.getElementById("myTicketsCountBadge");
-            badge.textContent = res.tickets.length;
+        if (res.status !== "success") return;
 
-            if (res.tickets.length === 0) {
-                list.innerHTML = `
-                    <div class="text-center py-12 text-slate-400">
-                        <svg class="w-12 h-12 mx-auto text-slate-300 mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M15 5v2m0 4v2m0 4v2M5 5a2 2 0 00-2 2v3a2 2 0 110 4v3a2 2 0 002 2h14a2 2 0 002-2v-3a2 2 0 110-4V7a2 2 0 00-2-2H5z"></path></svg>
-                        <p class="text-sm font-semibold text-slate-600">No tickets reserved yet in this session</p>
-                        <p class="text-xs text-slate-400 mt-0.5">Search any train and click "Book Berth" to generate an official digital ticket.</p>
-                    </div>
-                `;
-                return;
-            }
-
-            list.innerHTML = "";
-            res.tickets.forEach(ticket => {
-                const card = document.createElement("div");
-                card.className = "p-4 rounded-xl border border-slate-200 bg-white hover:border-blue-400 transition flex flex-col sm:flex-row sm:items-center justify-between gap-4";
-                
-                card.innerHTML = `
-                    <div class="space-y-1">
-                        <div class="flex items-center space-x-2">
-                            <span class="text-xs font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-800 mono">PNR: ${ticket.pnr}</span>
-                            <span class="text-xs font-bold text-slate-800">${ticket.train_number} ${ticket.train_name}</span>
-                            <span class="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">CONFIRMED</span>
-                        </div>
-                        <div class="text-xs text-slate-600">
-                            ${ticket.from_station} ➔ ${ticket.to_station} • Travel Date: <span class="font-semibold text-slate-900">${ticket.travel_date}</span>
-                        </div>
-                        <div class="text-xs text-slate-500">
-                            Passenger: <span class="font-bold text-slate-800">${ticket.passengers[0].name}</span> (${ticket.passengers[0].current_status})
-                        </div>
-                    </div>
-                    <div class="flex items-center space-x-3">
-                        <span class="font-black mono text-base text-slate-900">₹${ticket.grand_total.toFixed(2)}</span>
-                        <button class="btn-outline text-xs py-1.5 px-3 btn-view-ticket">View E-Ticket</button>
-                    </div>
-                `;
-
-                card.querySelector(".btn-view-ticket").addEventListener("click", () => {
-                    showOfficialTicket(ticket);
-                });
-
-                list.appendChild(card);
-            });
-        }
+        myTicketsCache = res.tickets;
+        const st = res.stats;
+        document.getElementById("myTicketsCountBadge").textContent = st.total;
+        document.getElementById("statTotal").textContent = st.total;
+        document.getElementById("statUpcoming").textContent = st.upcoming;
+        document.getElementById("statCompleted").textContent = st.completed;
+        document.getElementById("statCancelled").textContent = st.cancelled;
+        document.getElementById("statSpent").textContent = `₹${Number(st.total_spent).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+        renderTicketList();
     } catch (err) {
         console.error("Failed to load tickets:", err);
+    }
+}
+
+function ticketState(ticket) {
+    if (ticket.status === "CANCELLED") return "cancelled";
+    return ticket.is_upcoming ? "upcoming" : "completed";
+}
+
+function ticketStatusPill(ticket) {
+    const state = ticketState(ticket);
+    if (state === "cancelled") return `<span class="status-pill status-cancelled">Cancelled</span>`;
+    if (state === "completed") return `<span class="status-pill status-travelled">Travelled</span>`;
+    const bs = (ticket.passengers[0] && ticket.passengers[0].booking_status) || "";
+    if (bs.includes("CNF")) return `<span class="status-pill status-confirmed">Confirmed</span>`;
+    if (bs.includes("RAC")) return `<span class="status-pill status-rac">RAC</span>`;
+    return `<span class="status-pill status-waitlist">Waitlisted</span>`;
+}
+
+function renderTicketList() {
+    const list = document.getElementById("bookedTicketsList");
+    const tickets = myTicketsCache.filter(t => activeTicketFilter === "all" || ticketState(t) === activeTicketFilter);
+
+    if (tickets.length === 0) {
+        const msg = myTicketsCache.length === 0
+            ? ["You haven't booked any tickets yet", 'Search any train and click "Book Berth" - your tickets will be saved here.']
+            : ["No tickets in this list", "Try another filter above."];
+        list.innerHTML = `
+            <div class="text-center py-12 text-slate-400">
+                <svg class="w-12 h-12 mx-auto text-slate-300 mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M15 5v2m0 4v2m0 4v2M5 5a2 2 0 00-2 2v3a2 2 0 110 4v3a2 2 0 002 2h14a2 2 0 002-2v-3a2 2 0 110-4V7a2 2 0 00-2-2H5z"></path></svg>
+                <p class="text-sm font-semibold text-slate-600">${msg[0]}</p>
+                <p class="text-xs text-slate-400 mt-0.5">${msg[1]}</p>
+            </div>
+        `;
+        return;
+    }
+
+    list.innerHTML = "";
+    tickets.forEach(ticket => {
+        const state = ticketState(ticket);
+        const p0 = ticket.passengers[0] || { name: "-", current_status: "-" };
+        const extra = ticket.passengers.length > 1 ? ` +${ticket.passengers.length - 1} more` : "";
+        const card = document.createElement("div");
+        card.className = "p-4 rounded-xl border border-slate-200 bg-white hover:border-blue-400 transition flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+            + (state === "cancelled" ? " ticket-card-cancelled" : "");
+
+        card.innerHTML = `
+            <div class="space-y-1 min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                    <span class="text-xs font-bold px-2 py-0.5 rounded bg-blue-50 text-blue-800 mono">PNR: ${escapeHtml(ticket.pnr)}</span>
+                    <span class="text-xs font-bold text-slate-800">${escapeHtml(ticket.train_number)} ${escapeHtml(ticket.train_name)}</span>
+                    <span class="text-[10px] font-bold mono text-slate-600">${escapeHtml(ticket.coach_class)} • ${escapeHtml(ticket.quota)}</span>
+                    ${ticketStatusPill(ticket)}
+                </div>
+                <div class="text-xs text-slate-600">
+                    ${escapeHtml(ticket.from_station)} ➔ ${escapeHtml(ticket.to_station)} • Travel Date: <span class="font-semibold text-slate-900">${escapeHtml(ticket.travel_date)}</span>
+                </div>
+                <div class="text-xs text-slate-500">
+                    Passenger: <span class="font-bold text-slate-800">${escapeHtml(p0.name)}</span>${extra} (${escapeHtml(p0.current_status)}) • Booked ${escapeHtml(ticket.booking_timestamp)}
+                </div>
+            </div>
+            <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-black mono text-base text-slate-900 mr-1">₹${ticket.grand_total.toFixed(2)}</span>
+                <button class="btn-outline text-xs py-1.5 px-3 btn-view-ticket">View E-Ticket</button>
+                ${state === "upcoming" ? `<button class="btn-outline text-xs py-1.5 px-3 text-rose-700 btn-cancel-ticket">Cancel</button>` : ""}
+            </div>
+        `;
+
+        card.querySelector(".btn-view-ticket").addEventListener("click", () => showOfficialTicket(ticket));
+
+        const cancelBtn = card.querySelector(".btn-cancel-ticket");
+        if (cancelBtn) {
+            cancelBtn.addEventListener("click", async () => {
+                // Two-step confirm on the button itself
+                if (!cancelBtn.dataset.armed) {
+                    cancelBtn.dataset.armed = "1";
+                    cancelBtn.textContent = "Confirm cancel?";
+                    cancelBtn.classList.add("bg-rose-50", "border-rose-300");
+                    setTimeout(() => {
+                        if (cancelBtn.isConnected && cancelBtn.dataset.armed) {
+                            delete cancelBtn.dataset.armed;
+                            cancelBtn.textContent = "Cancel";
+                            cancelBtn.classList.remove("bg-rose-50", "border-rose-300");
+                        }
+                    }, 4000);
+                    return;
+                }
+                cancelBtn.disabled = true;
+                cancelBtn.textContent = "Cancelling...";
+                try {
+                    const res = await (await fetch(`/api/tickets/${encodeURIComponent(ticket.pnr)}/cancel`, { method: "POST" })).json();
+                    if (res.status !== "success") {
+                        cancelBtn.textContent = res.message || "Could not cancel";
+                    }
+                } catch (err) {
+                    console.error("Cancel failed:", err);
+                }
+                loadBookedTickets();
+            });
+        }
+
+        list.appendChild(card);
+    });
+}
+
+// ============================================================================
+// TWO-FACTOR AUTHENTICATION SETTINGS
+// ============================================================================
+
+let tfaConfirmAction = null;
+
+function showTfaMessage(text, kind) {
+    const box = document.getElementById("tfaMessage");
+    if (!text) { box.classList.add("hidden"); return; }
+    box.textContent = text;
+    box.className = "text-xs font-semibold rounded-lg px-3 py-2 " + (kind === "error"
+        ? "bg-rose-50 text-rose-700 border border-rose-200"
+        : kind === "warn" ? "bg-amber-50 text-amber-800 border border-amber-200"
+        : "bg-emerald-50 text-emerald-700 border border-emerald-200");
+}
+
+function showTfaState(state) {
+    ["tfaOff", "tfaSetup", "tfaOn"].forEach(id => document.getElementById(id).classList.add("hidden"));
+    document.getElementById({ off: "tfaOff", setup: "tfaSetup", on: "tfaOn" }[state]).classList.remove("hidden");
+}
+
+function renderTwoFactor(tf, backupWarning) {
+    const pill = document.getElementById("tfaStatusPill");
+    pill.className = "status-pill " + (tf.enabled ? "status-confirmed" : "status-cancelled");
+    pill.textContent = tf.enabled ? "On" : "Off";
+    if (!document.getElementById("tfaSetup").classList.contains("hidden")) return; // don't interrupt setup
+    showTfaState(tf.enabled ? "on" : "off");
+    if (tf.enabled) {
+        document.getElementById("tfaBackupLeft").textContent = tf.backup_codes_left;
+        document.getElementById("tfaEnabledSince").textContent = tf.enabled_at
+            ? ` since ${new Date(tf.enabled_at).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })}` : "";
+        if (backupWarning !== null && backupWarning !== undefined && backupWarning <= 3) {
+            showTfaMessage(`You logged in with a backup code. Only ${backupWarning} left - get new backup codes soon.`, "warn");
+        }
+    }
+}
+
+async function postJson(url, body) {
+    const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {})
+    });
+    return response.json();
+}
+
+function showBackupCodes(codes) {
+    const list = document.getElementById("tfaBackupCodeList");
+    list.innerHTML = codes.map(c => `<span>${escapeHtml(c)}</span>`).join("");
+    document.getElementById("tfaBackupCodes").classList.remove("hidden");
+    document.getElementById("btnTfaCopyCodes").onclick = async () => {
+        try {
+            await navigator.clipboard.writeText(codes.join("\n"));
+            document.getElementById("btnTfaCopyCodes").textContent = "Copied!";
+        } catch (e) {
+            document.getElementById("btnTfaCopyCodes").textContent = "Copy failed - write them down";
+        }
+    };
+}
+
+function initTwoFactor() {
+    document.getElementById("btnTfaStart").addEventListener("click", async () => {
+        showTfaMessage("");
+        const res = await postJson("/api/2fa/setup");
+        if (res.status !== "success") { showTfaMessage(res.message, "error"); return; }
+        document.getElementById("tfaQr").innerHTML = res.qr_svg;
+        document.getElementById("tfaManualKey").textContent = res.manual_key;
+        document.getElementById("tfaEnableCode").value = "";
+        showTfaState("setup");
+        document.getElementById("tfaEnableCode").focus();
+    });
+
+    document.getElementById("btnTfaCancelSetup").addEventListener("click", () => {
+        showTfaMessage("");
+        showTfaState("off");
+    });
+
+    document.getElementById("tfaEnableForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const res = await postJson("/api/2fa/enable", { code: document.getElementById("tfaEnableCode").value });
+        if (res.status !== "success") { showTfaMessage(res.message, "error"); return; }
+        showTfaState("on");
+        showTfaMessage("2FA is now on. You'll be asked for a code each time you log in.", "ok");
+        showBackupCodes(res.backup_codes);
+        loadAccountActivity();
+    });
+
+    document.querySelectorAll("[data-tfa-action]").forEach(btn => {
+        btn.addEventListener("click", () => {
+            tfaConfirmAction = btn.getAttribute("data-tfa-action");
+            document.getElementById("tfaConfirmHint").textContent = tfaConfirmAction === "disable"
+                ? "To turn off 2FA, confirm your password and a current code."
+                : "New backup codes replace all old ones. Confirm your password and a current code.";
+            document.getElementById("tfaConfirmSubmit").textContent = tfaConfirmAction === "disable" ? "Turn Off 2FA" : "Get New Codes";
+            document.getElementById("tfaConfirmPassword").value = "";
+            document.getElementById("tfaConfirmCode").value = "";
+            document.getElementById("tfaConfirmForm").classList.remove("hidden");
+            document.getElementById("tfaConfirmPassword").focus();
+        });
+    });
+
+    document.getElementById("btnTfaConfirmCancel").addEventListener("click", () => {
+        document.getElementById("tfaConfirmForm").classList.add("hidden");
+    });
+
+    document.getElementById("tfaConfirmForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const body = {
+            password: document.getElementById("tfaConfirmPassword").value,
+            code: document.getElementById("tfaConfirmCode").value
+        };
+        const url = tfaConfirmAction === "disable" ? "/api/2fa/disable" : "/api/2fa/backup_codes";
+        const res = await postJson(url, body);
+        if (res.status !== "success") { showTfaMessage(res.message, "error"); return; }
+        document.getElementById("tfaConfirmForm").classList.add("hidden");
+        if (tfaConfirmAction === "disable") {
+            document.getElementById("tfaBackupCodes").classList.add("hidden");
+            showTfaMessage("2FA is now off. You'll log in with just your password.", "warn");
+        } else {
+            showTfaMessage("New backup codes created. The old ones no longer work.", "ok");
+            showBackupCodes(res.backup_codes);
+        }
+        loadAccountActivity();
+    });
+
+    document.getElementById("btnTfaCodesSaved").addEventListener("click", () => {
+        document.getElementById("tfaBackupCodes").classList.add("hidden");
+        document.getElementById("tfaBackupCodeList").innerHTML = "";
+    });
+}
+
+async function loadAccountActivity() {
+    try {
+        const res = await (await fetch("/api/account")).json();
+        if (res.status !== "success") return;
+        const since = new Date(res.account.member_since);
+        document.getElementById("accountMemberSince").textContent =
+            `Member since ${since.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })} • recent logins to your account`;
+
+        const tbody = document.getElementById("loginHistoryRows");
+        tbody.innerHTML = "";
+        res.login_history.slice(0, 5).forEach(h => {
+            const ua = h.user_agent || "";
+            const device = /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : /Firefox\//.test(ua) ? "Firefox"
+                : /Safari\//.test(ua) ? "Safari" : (ua ? ua.split(" ")[0] : "Unknown");
+            const os = /Windows/.test(ua) ? "Windows" : /Android/.test(ua) ? "Android" : /iPhone|iPad/.test(ua) ? "iOS"
+                : /Mac OS/.test(ua) ? "macOS" : /Linux/.test(ua) ? "Linux" : "";
+            const tr = document.createElement("tr");
+            tr.innerHTML = `
+                <td class="py-2 pr-4 mono text-slate-700 whitespace-nowrap">${escapeHtml(new Date(h.attempted_at).toLocaleString("en-IN"))}</td>
+                <td class="py-2 pr-4">${h.success
+                    ? '<span class="status-pill status-confirmed">Success</span>'
+                    : '<span class="status-pill status-waitlist">Failed</span>'}
+                    <span class="text-[10px] text-slate-500 ml-1">${{ "2fa": "2FA code", "backup_code": "Backup code" }[h.method] || "Password"}</span></td>
+                <td class="py-2 pr-4 mono text-slate-600">${escapeHtml(h.ip_address || "-")}</td>
+                <td class="py-2 text-slate-600">${escapeHtml(device)}${os ? " on " + escapeHtml(os) : ""}</td>
+            `;
+            tbody.appendChild(tr);
+        });
+        renderTwoFactor(res.two_factor, res.backup_codes_left_warning);
+    } catch (err) {
+        console.error("Failed to load account activity:", err);
     }
 }
 
@@ -564,8 +865,15 @@ async function loadBookedTickets() {
 // PNR FORECAST & SPEEDOMETER ENGINE
 // ============================================================================
 
+function getSelectedForecastTrainNumber() {
+    const v = document.getElementById("popularTrain").value;
+    if (!v) return null;
+    try { return JSON.parse(v).number; } catch (e) { return null; }
+}
+
 function getFormPayload() {
     return {
+        train_number: getSelectedForecastTrainNumber(),
         corridor: document.getElementById("corridor").value,
         train_category: document.getElementById("trainCategory").value,
         coach_class: document.getElementById("coachClass").value,
@@ -652,6 +960,114 @@ function renderPredictionResults(data) {
     renderTrajectoryChart(data.trajectory);
     renderQuotaComparison(data.quota_comparison);
     renderClassAlternatives(data.class_alternatives);
+    renderAlternativeTrains(data.alternatives, prob);
+}
+
+// ============================================================================
+// LOW-PROBABILITY RESCUE: SUGGEST OTHER TRAINS & BOOK DIRECTLY
+// ============================================================================
+
+function renderAlternativeTrains(alt, currentProb) {
+    const section = document.getElementById("altTrainsSection");
+    if (!alt) {
+        section.classList.add("hidden");
+        return;
+    }
+    section.classList.remove("hidden");
+
+    document.getElementById("altTrainsSubtitle").textContent =
+        `Your ticket has only a ${currentProb}% chance (below ${alt.threshold_pct}%). ` +
+        `These ${alt.origin} ➔ ${alt.destination} options have a better chance of a confirmed berth.`;
+    document.getElementById("altTrainsTravelDate").textContent = `Travel date: ${alt.travel_date}`;
+
+    const list = document.getElementById("altTrainsList");
+    list.innerHTML = "";
+
+    if (alt.trains.length === 0) {
+        list.innerHTML = `<p class="text-xs text-slate-500 py-3">No direct train on this route has a better chance right now. Try the break-journey route below or Tatkal booking.</p>`;
+    }
+
+    alt.trains.forEach((t, idx) => {
+        let statusBadge;
+        if (t.availability.includes("AVL")) {
+            statusBadge = `<span class="badge-available">${t.availability}</span>`;
+        } else if (t.availability.includes("RAC")) {
+            statusBadge = `<span class="badge-rac">${t.availability}</span>`;
+        } else {
+            statusBadge = `<span class="badge-waitlist">${t.availability}</span>`;
+        }
+        const chanceText = t.ai_tier === "AVAILABLE" ? "Confirmed seat" : `${t.ai_probability}% chance`;
+        const sameTrainNote = t.same_train ? `<span class="text-[10px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded">Same train, other class</span>` : "";
+        const bestNote = idx === 0 ? `<span class="text-[10px] font-bold text-emerald-700 bg-emerald-100 border border-emerald-300 px-1.5 py-0.5 rounded">Best option</span>` : "";
+
+        const row = document.createElement("div");
+        row.className = "alt-train-row" + (idx === 0 ? " best" : "");
+        row.innerHTML = `
+            <div class="min-w-0 flex-1 space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-black text-slate-900 mono text-sm">${t.train_number}</span>
+                    <span class="font-bold text-slate-800 text-sm">${t.train_name}</span>
+                    <span class="font-extrabold text-slate-900 mono text-xs px-1.5 py-0.5 rounded bg-slate-100">${t.coach_class}</span>
+                    ${bestNote} ${sameTrainNote}
+                </div>
+                <div class="text-[11px] text-slate-500 mono">${t.dep_time} ➔ ${t.arr_time} • ${t.duration} • ${t.runs_on}</div>
+            </div>
+            <div class="flex items-center gap-3 flex-wrap">
+                ${statusBadge}
+                <div class="text-right">
+                    <span class="block text-sm font-extrabold text-emerald-700 mono">${chanceText}</span>
+                    <span class="block text-[10px] text-slate-500">+${t.gain_pct} pts vs your ticket</span>
+                </div>
+                <span class="font-black text-slate-800 text-sm mono">₹${t.fare}</span>
+                <button type="button" class="btn-primary text-xs py-1.5 px-3">Book Now</button>
+            </div>
+        `;
+        row.querySelector("button").addEventListener("click", () => {
+            openBookingModal({
+                train_number: t.train_number,
+                train_name: t.train_name,
+                coach_class: t.coach_class,
+                fare: t.fare,
+                availability: t.availability,
+                corridor: alt.corridor,
+                travel_date: alt.travel_date,
+                quota: alt.quota
+            });
+        });
+        list.appendChild(row);
+    });
+
+    // Break-journey fallback (confirmed seats via a junction)
+    const splitBox = document.getElementById("altSplitJourney");
+    const smart = alt.split_journey;
+    if (!smart) {
+        splitBox.classList.add("hidden");
+        return;
+    }
+    splitBox.classList.remove("hidden");
+    splitBox.innerHTML = `
+        <div class="rounded-lg border border-blue-200 bg-blue-50 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div class="space-y-1 min-w-0">
+                <span class="text-[10px] font-bold uppercase tracking-wide text-blue-700">Or split your journey</span>
+                <div class="text-sm font-bold text-slate-900">${smart.title}</div>
+                <div class="text-[11px] text-slate-600">Leg 1: ${smart.leg1.train} (${smart.leg1.status}) • Leg 2: ${smart.leg2.train} (${smart.leg2.status})</div>
+                <div class="text-[11px] text-slate-600">${smart.layover} • Total ${smart.total_duration}</div>
+            </div>
+            <button type="button" class="btn-outline text-xs py-1.5 px-3 flex-shrink-0">Book Split Journey</button>
+        </div>
+    `;
+    splitBox.querySelector("button").addEventListener("click", () => {
+        openBookingModal({
+            train_number: smart.leg2.train.split(" ")[0],
+            train_name: `${smart.title} (${smart.hub})`,
+            coach_class: "3A",
+            fare: 2240,
+            availability: "AVL (Confirmed Connection)",
+            corridor: alt.corridor,
+            travel_date: alt.travel_date,
+            quota: alt.quota
+        });
+    });
 }
 
 function animateValue(id, start, end, duration) {

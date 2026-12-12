@@ -10,14 +10,26 @@ import json
 import random
 import time
 import datetime
+import warnings
 import joblib
 import numpy as np
 import pandas as pd
-from flask import Flask, request, jsonify, render_template
+from flask import Flask, request, jsonify, render_template, session, redirect, url_for
+from werkzeug.security import generate_password_hash, check_password_hash
+
+import database as db
+import two_factor as tfa
+
+warnings.filterwarnings("ignore")
 
 app = Flask(__name__)
+# Set RAILPREDICT_SECRET_KEY in production; the fallback is for local development only
+app.secret_key = os.environ.get("RAILPREDICT_SECRET_KEY", "railpredict-local-dev-key")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# Built-in demo account so the app can be opened without signing up first
+DEMO_USERNAME = "demo"
+DEMO_PASSWORD = "demo123"
 MODEL_PATH = os.path.join(BASE_DIR, "models", "irctc_pnr_model.joblib")
 METRICS_PATH = os.path.join(BASE_DIR, "models", "model_metrics.json")
 
@@ -29,8 +41,8 @@ model = joblib.load(MODEL_PATH)
 with open(METRICS_PATH, "r") as f:
     model_metrics = json.load(f)
 
-# In-memory booking store for simulated tickets during user session
-BOOKED_TICKETS = []
+# SQLite database: user accounts, login history and booked tickets
+db.init_db(DEMO_USERNAME, "Demo Traveller", generate_password_hash(DEMO_PASSWORD))
 
 CORRIDOR_METADATA = {
     "Delhi-Mumbai": {
@@ -477,12 +489,20 @@ CORRIDOR_METADATA = {
 
 def compute_engineered_features(df_input):
     df_feat = df_input.copy()
+    cancellation_multiplier = (
+        (1.0 - 0.55 * df_feat["is_festive_season"]) * 
+        (1.0 - 0.25 * df_feat["is_weekend"])
+    )
+    df_feat["effective_cancellation_rate"] = df_feat["base_cancellation_rate"] * cancellation_multiplier
     df_feat["wl_per_day"] = df_feat["current_wl"] / (df_feat["lead_time_days"] + 1e-4)
     df_feat["log_current_wl"] = np.log1p(df_feat["current_wl"])
     df_feat["lead_time_sqrt"] = np.sqrt(df_feat["lead_time_days"])
     df_feat["expected_clearance_ratio"] = (
-        df_feat["lead_time_days"] * df_feat["base_cancellation_rate"] * 10
+        df_feat["lead_time_days"] * df_feat["effective_cancellation_rate"] * 10
     ) / (df_feat["current_wl"] + 1)
+    df_feat["rush_pressure"] = (
+        df_feat["is_festive_season"] * 2.0 + df_feat["is_weekend"] * 1.0
+    )
     return df_feat
 
 def predict_single_pnr(data):
@@ -516,6 +536,14 @@ def predict_single_pnr(data):
     raw_prob = float(model.predict_proba(df_engineered)[0, 1])
     prob_pct = round(raw_prob * 100, 1)
     
+    rush_notes = []
+    if is_festive_season and is_weekend:
+        rush_notes.append("⚠️ Festive Peak + Weekend Travel: Passenger retention is at peak (~60% lower cancellations). Normal clearance velocity is heavily throttled.")
+    elif is_festive_season:
+        rush_notes.append("⚠️ Festive Season Demand: Ticket cancellations drop drastically as passengers hold confirmed berths. Clearance moves much slower.")
+    elif is_weekend:
+        rush_notes.append("📅 Weekend Travel Rush: Elevated weekend demand across corporate and leisure routes slows down waitlist turnover.")
+
     if prob_pct >= 75.0:
         tier = "HIGH"
         tier_label = "High Confirmation Likelihood"
@@ -523,10 +551,10 @@ def predict_single_pnr(data):
         recommendation = "Safe to Book & Retain"
         action_summary = "High probability of berth confirmation before final chart preparation. Proceed with standard booking."
         advice = [
-            f"Your waitlist rank ({quota}-{current_wl}) has high clearance velocity on {corridor}.",
+            f"Your waitlist rank ({quota}-{current_wl}) has strong clearance prospects on {corridor}.",
             f"Expected confirmation window: ~{max(1, int(lead_time_days * 0.4))} to {lead_time_days} days prior to departure.",
             "Minimal risk of ticket being auto-cancelled on chart preparation."
-        ]
+        ] + rush_notes
     elif prob_pct >= 40.0:
         tier = "MEDIUM"
         tier_label = "RAC / Moderate Uncertainty"
@@ -538,7 +566,7 @@ def predict_single_pnr(data):
             "Higher likelihood of receiving RAC (Reservation Against Cancellation - half berth allotment).",
             "Set a calendar reminder 24 hours prior to departure to monitor chart prep movements.",
             "Keep a Tatkal booking window as an active standby fallback."
-        ]
+        ] + rush_notes
     else:
         tier = "LOW"
         tier_label = "High Risk / Likely Dropped"
@@ -550,7 +578,7 @@ def predict_single_pnr(data):
             "Tatkal Quota: Be ready at 10:00 AM (AC) or 11:00 AM (Non-AC) 1 day prior to origin station departure.",
             "Consider switching to higher-capacity classes (3E, SL) or parallel Superfast services.",
             "Consider our Smart Break-Journey via intermediate junction stations."
-        ]
+        ] + rush_notes
         
     return {
         "probability": raw_prob,
@@ -573,9 +601,285 @@ def predict_single_pnr(data):
         }
     }
 
+# Below this confirmation chance, the forecaster suggests other trains to book instead
+LOW_PROBABILITY_THRESHOLD = 50.0
+
+
+def score_class_option(train, coach_class, corridor, quota, days_left, is_festive_season, is_weekend):
+    """Availability, fare and AI confirmation chance for one class of one train."""
+    raw_avail = train.get("availability", {}).get(coach_class, "AVL 15")
+    fare = train.get("fares", {}).get(coach_class, 1200)
+
+    if "WL" in raw_avail:
+        try:
+            wl_num = int(raw_avail.replace("WL", "").strip())
+        except Exception:
+            wl_num = 20
+        pred_res = predict_single_pnr({
+            "corridor": corridor,
+            "train_category": train["category"],
+            "coach_class": coach_class,
+            "quota": quota,
+            "current_wl": wl_num,
+            "lead_time_days": days_left,
+            "is_festive_season": is_festive_season,
+            "is_weekend": is_weekend
+        })
+        ai_prob = pred_res["probability_pct"]
+        ai_tier = pred_res["risk_tier"]
+    elif "RAC" in raw_avail:
+        ai_prob = 85.0
+        if is_festive_season:
+            ai_prob -= 20.0
+        if is_weekend:
+            ai_prob -= 10.0
+        ai_prob = round(ai_prob, 1)
+        ai_tier = "HIGH" if ai_prob >= 75.0 else "MEDIUM"
+    else:
+        ai_prob = 100.0
+        ai_tier = "AVAILABLE"
+
+    return {
+        "coach_class": coach_class,
+        "fare": fare,
+        "availability": raw_avail,
+        "ai_probability": ai_prob,
+        "ai_tier": ai_tier
+    }
+
+
+def build_train_entry(train, corridor, quota, days_left, is_festive_season, is_weekend):
+    corr_info = CORRIDOR_METADATA.get(corridor, CORRIDOR_METADATA["Delhi-Mumbai"])
+    return {
+        "number": train["number"],
+        "name": train["name"],
+        "category": train["category"],
+        "dep_time": train["dep_time"],
+        "arr_time": train["arr_time"],
+        "duration": train["duration"],
+        "runs_on": train["runs_on"],
+        "origin_code": corr_info["origin_code"],
+        "dest_code": corr_info["dest_code"],
+        "class_options": [
+            score_class_option(train, c, corridor, quota, days_left, is_festive_season, is_weekend)
+            for c in train["classes"]
+        ]
+    }
+
+
+def suggest_alternative_trains(data, current_prob_pct, limit=5):
+    """
+    When the forecast is weak, rank every bookable train/class on the same corridor
+    that beats the user's current chance, so they can switch and book instead.
+    """
+    corridor = data.get("corridor", "Delhi-Mumbai")
+    corr_info = CORRIDOR_METADATA.get(corridor, CORRIDOR_METADATA["Delhi-Mumbai"])
+    quota = data.get("quota", "GNWL")
+    days_left = max(int(data.get("lead_time_days", 14)), 1)
+    is_festive_season = int(data.get("is_festive_season", 0))
+    is_weekend = int(data.get("is_weekend", 0))
+    current_train = str(data.get("train_number") or "")
+    current_class = data.get("coach_class", "3A")
+    travel_date = (datetime.date.today() + datetime.timedelta(days=days_left)).strftime("%Y-%m-%d")
+
+    options = []
+    for train in corr_info["popular_trains"]:
+        for c in train["classes"]:
+            if train["number"] == current_train and c == current_class:
+                continue  # that's the ticket being forecast
+            opt = score_class_option(train, c, corridor, quota, days_left, is_festive_season, is_weekend)
+            if opt["ai_probability"] <= current_prob_pct:
+                continue
+            opt.update({
+                "train_number": train["number"],
+                "train_name": train["name"],
+                "category": train["category"],
+                "dep_time": train["dep_time"],
+                "arr_time": train["arr_time"],
+                "duration": train["duration"],
+                "runs_on": train["runs_on"],
+                "same_train": train["number"] == current_train,
+                "gain_pct": round(opt["ai_probability"] - current_prob_pct, 1)
+            })
+            options.append(opt)
+
+    # Best chance first; among equally safe options, the cheaper one first
+    options.sort(key=lambda o: (-o["ai_probability"], o["fare"]))
+
+    return {
+        "threshold_pct": LOW_PROBABILITY_THRESHOLD,
+        "corridor": corridor,
+        "origin": f"{corr_info['origin_name']} ({corr_info['origin_code']})",
+        "destination": f"{corr_info['dest_name']} ({corr_info['dest_code']})",
+        "travel_date": travel_date,
+        "quota": quota,
+        "trains": options[:limit],
+        "split_journey": corr_info.get("split_journey")
+    }
+
+
+# ============================================================================
+# AUTHENTICATION: login page is the entry point of the app
+# ============================================================================
+
+PUBLIC_ENDPOINTS = {"login", "login_2fa", "signup", "static"}
+# How long the user has to enter their 2FA code after the correct password
+PENDING_2FA_SECONDS = 300
+
+
+def start_session(user, previous_login):
+    session.clear()
+    session["user_id"] = user["id"]
+    session["username"] = user["username"]
+    session["full_name"] = user["full_name"]
+    session["previous_login"] = previous_login
+
+
+def format_login_time(iso_ts):
+    if not iso_ts:
+        return None
+    return datetime.datetime.fromisoformat(iso_ts).strftime("%d %b %Y, %I:%M %p")
+
+
+@app.before_request
+def require_login():
+    # Drop logins that can't be used: cookies from before the database existed
+    # (no user_id) or for an account that is no longer in the database
+    stale = "username" in session and not session.get("user_id")
+    if stale or (session.get("user_id") and db.get_user_by_id(session["user_id"]) is None):
+        session.clear()
+    if request.endpoint in PUBLIC_ENDPOINTS or session.get("user_id"):
+        return None
+    if request.path.startswith("/api/"):
+        return jsonify({"status": "error", "message": "Please log in first"}), 401
+    return redirect(url_for("login"))
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if session.get("user_id"):
+        return redirect(url_for("index"))
+    error = None
+    username = ""
+    if request.method == "POST":
+        username = request.form.get("username", "").strip().lower()
+        password = request.form.get("password", "")
+        user = db.get_user_by_username(username)
+        ok = bool(user) and check_password_hash(user["password_hash"], password)
+        if ok and user["totp_enabled"]:
+            # Password is right; the login only completes after the 2FA code
+            session.clear()
+            session["pending_2fa_user_id"] = user["id"]
+            session["pending_2fa_at"] = time.time()
+            return redirect(url_for("login_2fa"))
+        previous_login = db.record_login(
+            username, user["id"] if user else None, ok,
+            ip_address=request.remote_addr, user_agent=request.headers.get("User-Agent")
+        )
+        if ok:
+            start_session(user, previous_login)
+            return redirect(url_for("index"))
+        error = "Incorrect username or password."
+    return render_template("login.html", mode="login", error=error, username=username,
+                           demo_username=DEMO_USERNAME, demo_password=DEMO_PASSWORD)
+
+
+def verify_second_factor(user, code):
+    """Check an authenticator-app code or a backup code for this user.
+    Returns the method used ('2fa' or 'backup_code'), or None if the code is wrong."""
+    if tfa.looks_like_backup_code(code):
+        return "backup_code" if db.use_backup_code(user["id"], code) else None
+    step = tfa.matching_step(user["totp_secret"], code)
+    if step is not None and db.claim_totp_step(user["id"], step):
+        return "2fa"
+    return None
+
+
+def is_2fa_locked(user_id):
+    return db.count_recent_failed_2fa(user_id, tfa.LOCKOUT_MINUTES) >= tfa.MAX_FAILED_ATTEMPTS
+
+
+@app.route("/login/2fa", methods=["GET", "POST"])
+def login_2fa():
+    user_id = session.get("pending_2fa_user_id")
+    started = session.get("pending_2fa_at", 0)
+    if not user_id:
+        return redirect(url_for("login"))
+    user = db.get_user_by_id(user_id)
+    if user is None or not user["totp_enabled"] or time.time() - started > PENDING_2FA_SECONDS:
+        session.clear()
+        return render_template("login.html", mode="login", username="",
+                               error="Your sign-in took too long. Please log in again.",
+                               demo_username=DEMO_USERNAME, demo_password=DEMO_PASSWORD)
+
+    error = None
+    if request.method == "POST":
+        if is_2fa_locked(user_id):
+            error = f"Too many wrong codes. Please wait {tfa.LOCKOUT_MINUTES} minutes and try again."
+        else:
+            code = request.form.get("code", "")
+            method = verify_second_factor(user, code)
+            previous_login = db.record_login(
+                user["username"], user_id, method is not None,
+                ip_address=request.remote_addr, user_agent=request.headers.get("User-Agent"),
+                method=method or "2fa"
+            )
+            if method:
+                start_session(user, previous_login)
+                if method == "backup_code":
+                    session["backup_codes_left"] = db.count_unused_backup_codes(user_id)
+                return redirect(url_for("index"))
+            error = "That code is not correct. Check your authenticator app and try again."
+            if is_2fa_locked(user_id):
+                error = f"Too many wrong codes. Please wait {tfa.LOCKOUT_MINUTES} minutes and try again."
+    return render_template("login.html", mode="2fa", error=error, username=user["username"],
+                           demo_username=DEMO_USERNAME, demo_password=DEMO_PASSWORD)
+
+
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    if session.get("user_id"):
+        return redirect(url_for("index"))
+    error = None
+    username = ""
+    full_name = ""
+    if request.method == "POST":
+        full_name = request.form.get("full_name", "").strip()
+        username = request.form.get("username", "").strip().lower()
+        password = request.form.get("password", "")
+        confirm = request.form.get("confirm_password", "")
+        if not full_name or not username or not password:
+            error = "Please fill in all fields."
+        elif not username.replace("_", "").replace(".", "").isalnum() or not 3 <= len(username) <= 30:
+            error = "Username must be 3-30 letters, numbers, dots or underscores."
+        elif len(password) < 6:
+            error = "Password must be at least 6 characters."
+        elif password != confirm:
+            error = "Passwords do not match."
+        else:
+            user_id = db.create_user(username, full_name, generate_password_hash(password))
+            if user_id is None:
+                error = "That username is already taken."
+            else:
+                db.record_login(username, user_id, True,
+                                ip_address=request.remote_addr, user_agent=request.headers.get("User-Agent"))
+                start_session(db.get_user_by_id(user_id), None)
+                return redirect(url_for("index"))
+    return render_template("login.html", mode="signup", error=error, username=username,
+                           full_name=full_name, demo_username=DEMO_USERNAME, demo_password=DEMO_PASSWORD)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
 @app.route("/")
 def index():
-    return render_template("index.html")
+    return render_template("index.html", full_name=session.get("full_name", ""),
+                           username=session.get("username", ""),
+                           previous_login=format_login_time(session.get("previous_login")))
 
 @app.route("/api/corridors", methods=["GET"])
 def get_corridors():
@@ -621,7 +925,9 @@ def predict():
         for d in days_range:
             sim_data = data.copy()
             sim_data["lead_time_days"] = d
-            decay_factor = (d / lead_time) ** 0.85
+            # Slower waitlist queue decay during festive rush due to low cancellation turnover
+            exp_power = 0.55 if sim_data.get("is_festive_season") else 0.85
+            decay_factor = (d / lead_time) ** exp_power
             sim_data["current_wl"] = max(1, int(current_wl * decay_factor))
             sim_pred = predict_single_pnr(sim_data)
             trajectory_points.append({
@@ -664,7 +970,13 @@ def predict():
                     "recommendation": c_pred["recommendation"]
                 })
         result["class_alternatives"] = sorted(class_alternatives, key=lambda x: x["probability_pct"], reverse=True)
-        
+
+        # Low chance: suggest other trains the user can book right away
+        if result["probability_pct"] < LOW_PROBABILITY_THRESHOLD:
+            result["alternatives"] = suggest_alternative_trains(data, result["probability_pct"])
+        else:
+            result["alternatives"] = None
+
         return jsonify({
             "status": "success",
             "data": result
@@ -720,69 +1032,30 @@ def search_trains():
     
     corr_info = CORRIDOR_METADATA.get(corridor, CORRIDOR_METADATA["Delhi-Mumbai"])
     
-    # Calculate days to travel from date
+    # Calculate days to travel from date and auto-detect weekend
     try:
         dt = datetime.datetime.strptime(travel_date, "%Y-%m-%d").date()
         days_left = max(1, (dt - datetime.date.today()).days)
+        is_date_weekend = 1 if dt.weekday() in (5, 6) else 0
     except Exception:
         days_left = 15
+        is_date_weekend = 0
 
-    results = []
-    for train in corr_info["popular_trains"]:
-        train_entry = {
-            "number": train["number"],
-            "name": train["name"],
-            "category": train["category"],
-            "dep_time": train["dep_time"],
-            "arr_time": train["arr_time"],
-            "duration": train["duration"],
-            "runs_on": train["runs_on"],
-            "origin_code": corr_info["origin_code"],
-            "dest_code": corr_info["dest_code"],
-            "class_options": []
-        }
-        
-        for c in train["classes"]:
-            raw_avail = train.get("availability", {}).get(c, "AVL 15")
-            fare = train.get("fares", {}).get(c, 1200)
-            
-            # If waitlisted, compute real-time AI confirmation likelihood
-            ai_prob = None
-            ai_tier = "AVAILABLE"
-            if "WL" in raw_avail:
-                try:
-                    wl_num = int(raw_avail.replace("WL", "").strip())
-                except Exception:
-                    wl_num = 20
-                
-                pred_input = {
-                    "corridor": corridor,
-                    "train_category": train["category"],
-                    "coach_class": c,
-                    "quota": quota,
-                    "current_wl": wl_num,
-                    "lead_time_days": days_left
-                }
-                pred_res = predict_single_pnr(pred_input)
-                ai_prob = pred_res["probability_pct"]
-                ai_tier = pred_res["risk_tier"]
-            elif "RAC" in raw_avail:
-                ai_prob = 85.0
-                ai_tier = "HIGH"
-            else:
-                ai_prob = 100.0
-                ai_tier = "AVAILABLE"
-                
-            train_entry["class_options"].append({
-                "coach_class": c,
-                "fare": fare,
-                "availability": raw_avail,
-                "ai_probability": ai_prob,
-                "ai_tier": ai_tier
-            })
-            
-        results.append(train_entry)
-        
+    # Auto-detect weekend if not explicitly passed
+    is_weekend_arg = request.args.get("is_weekend")
+    if is_weekend_arg is not None:
+        is_weekend = int(is_weekend_arg)
+    else:
+        is_weekend = is_date_weekend
+
+    is_festive_arg = request.args.get("is_festive_season")
+    is_festive_season = int(is_festive_arg) if is_festive_arg is not None else 0
+
+    results = [
+        build_train_entry(train, corridor, quota, days_left, is_festive_season, is_weekend)
+        for train in corr_info["popular_trains"]
+    ]
+
     return jsonify({
         "status": "success",
         "corridor": corridor,
@@ -790,6 +1063,8 @@ def search_trains():
         "destination": f"{corr_info['dest_name']} ({corr_info['dest_code']})",
         "travel_date": travel_date,
         "days_left": days_left,
+        "is_festive_season": is_festive_season,
+        "is_weekend": is_weekend,
         "trains": results,
         "split_journey": corr_info.get("split_journey")
     })
@@ -804,9 +1079,12 @@ def book_ticket():
         data = request.get_json(force=True)
         
         # Generate authentic 10-digit PNR (Indian Railways convention: 3 digits + '-' + 7 digits)
-        prefix = random.choice([248, 482, 621, 834, 192])
-        suffix = random.randint(1000000, 9999999)
-        pnr_number = f"{prefix}-{suffix}"
+        while True:
+            prefix = random.choice([248, 482, 621, 834, 192])
+            suffix = random.randint(1000000, 9999999)
+            pnr_number = f"{prefix}-{suffix}"
+            if not db.pnr_exists(pnr_number):
+                break
         
         # Passengers
         passengers = data.get("passengers", [
@@ -859,6 +1137,7 @@ def book_ticket():
                 "gender": p.get("gender", "M"),
                 "booking_status": booking_status,
                 "current_status": current_status,
+                "berth_pref": pref,
                 "berth_type": berth_type
             })
             
@@ -882,7 +1161,10 @@ def book_ticket():
             "qr_code_token": f"IRCTC-PNR-{pnr_number}-{train_number}-{travel_date}"
         }
         
-        BOOKED_TICKETS.insert(0, booking_record)
+        booking_record["corridor"] = corridor
+        booking_record["availability"] = availability_status
+        db.save_ticket(session["user_id"], booking_record)
+        booking_record = db.get_ticket(session["user_id"], pnr_number)
         
         return jsonify({
             "status": "success",
@@ -894,9 +1176,129 @@ def book_ticket():
 
 @app.route("/api/my_tickets", methods=["GET"])
 def get_my_tickets():
+    user_id = session["user_id"]
     return jsonify({
         "status": "success",
-        "tickets": BOOKED_TICKETS
+        "tickets": db.get_tickets_for_user(user_id),
+        "stats": db.get_booking_stats(user_id)
+    })
+
+
+@app.route("/api/tickets/<pnr>/cancel", methods=["POST"])
+def cancel_ticket(pnr):
+    result = db.cancel_ticket(session["user_id"], pnr)
+    if result == "not_found":
+        return jsonify({"status": "error", "message": "Ticket not found"}), 404
+    if result == "already_cancelled":
+        return jsonify({"status": "error", "message": "This ticket is already cancelled"}), 409
+    return jsonify({"status": "success", "ticket": db.get_ticket(session["user_id"], pnr)})
+
+
+# ---------------------------------------------------------------------------
+# Two-factor authentication settings (for the logged-in user)
+# ---------------------------------------------------------------------------
+
+def two_factor_status(user):
+    return {
+        "enabled": bool(user["totp_enabled"]),
+        "enabled_at": user["totp_enabled_at"],
+        "backup_codes_left": db.count_unused_backup_codes(user["id"]) if user["totp_enabled"] else 0
+    }
+
+
+@app.route("/api/2fa/setup", methods=["POST"])
+def two_factor_setup():
+    """Step 1: make a new secret and show it as a QR code. Nothing is saved until it is confirmed."""
+    user = db.get_user_by_id(session["user_id"])
+    if user["totp_enabled"]:
+        return jsonify({"status": "error", "message": "Two-factor authentication is already on"}), 409
+    secret = tfa.new_secret()
+    session["setup_totp_secret"] = secret
+    uri = tfa.provisioning_uri(secret, user["username"])
+    return jsonify({
+        "status": "success",
+        "qr_svg": tfa.qr_svg(uri),
+        "manual_key": tfa.format_secret(secret),
+        "issuer": tfa.ISSUER_NAME,
+        "account": user["username"]
+    })
+
+
+@app.route("/api/2fa/enable", methods=["POST"])
+def two_factor_enable():
+    """Step 2: the user types a code from the app; if it matches, 2FA is switched on."""
+    data = request.get_json(silent=True) or {}
+    secret = session.get("setup_totp_secret")
+    if not secret:
+        return jsonify({"status": "error", "message": "Start the setup again"}), 400
+    step = tfa.matching_step(secret, data.get("code", ""))
+    if step is None:
+        return jsonify({"status": "error", "message": "That code is not correct. Try the newest code in your app."}), 400
+    codes = tfa.new_backup_codes()
+    db.enable_totp(session["user_id"], secret, codes)
+    db.claim_totp_step(session["user_id"], step)
+    session.pop("setup_totp_secret", None)
+    user = db.get_user_by_id(session["user_id"])
+    return jsonify({"status": "success", "backup_codes": codes, "two_factor": two_factor_status(user)})
+
+
+def check_password_and_code(user, data):
+    if not check_password_hash(user["password_hash"], data.get("password", "")):
+        return "Your password is not correct."
+    if is_2fa_locked(user["id"]):
+        return f"Too many wrong codes. Please wait {tfa.LOCKOUT_MINUTES} minutes and try again."
+    method = verify_second_factor(user, data.get("code", ""))
+    if method is None:
+        db.record_login(user["username"], user["id"], False, ip_address=request.remote_addr,
+                        user_agent=request.headers.get("User-Agent"), method="2fa")
+        return "That code is not correct."
+    return None
+
+
+@app.route("/api/2fa/disable", methods=["POST"])
+def two_factor_disable():
+    data = request.get_json(silent=True) or {}
+    user = db.get_user_by_id(session["user_id"])
+    if not user["totp_enabled"]:
+        return jsonify({"status": "error", "message": "Two-factor authentication is already off"}), 409
+    problem = check_password_and_code(user, data)
+    if problem:
+        return jsonify({"status": "error", "message": problem}), 400
+    db.disable_totp(user["id"])
+    return jsonify({"status": "success", "two_factor": two_factor_status(db.get_user_by_id(user["id"]))})
+
+
+@app.route("/api/2fa/backup_codes", methods=["POST"])
+def two_factor_new_backup_codes():
+    """Replace all backup codes (old ones stop working). Needs password + a current code."""
+    data = request.get_json(silent=True) or {}
+    user = db.get_user_by_id(session["user_id"])
+    if not user["totp_enabled"]:
+        return jsonify({"status": "error", "message": "Turn on two-factor authentication first"}), 409
+    problem = check_password_and_code(user, data)
+    if problem:
+        return jsonify({"status": "error", "message": problem}), 400
+    codes = tfa.new_backup_codes()
+    db.replace_backup_codes(user["id"], codes)
+    session.pop("backup_codes_left", None)
+    return jsonify({"status": "success", "backup_codes": codes,
+                    "two_factor": two_factor_status(db.get_user_by_id(user["id"]))})
+
+
+@app.route("/api/account", methods=["GET"])
+def get_account():
+    user = db.get_user_by_id(session["user_id"])
+    return jsonify({
+        "status": "success",
+        "account": {
+            "username": user["username"],
+            "full_name": user["full_name"],
+            "member_since": user["created_at"],
+            "last_login_at": user["last_login_at"]
+        },
+        "login_history": db.get_login_history(user["id"]),
+        "two_factor": two_factor_status(user),
+        "backup_codes_left_warning": session.get("backup_codes_left")
     })
 
 @app.route("/api/tatkal_status", methods=["GET"])
